@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"filippo.io/mldsa"
 	"github.com/mitchellh/go-testing-interface"
 
 	"github.com/hashicorp/go-uuid"
@@ -92,6 +93,71 @@ func testCA(t testing.T, xc *structs.CARoot, keyType string, keyBits int, ttl ti
 	} else {
 		after = after.AddDate(10, 0, 0)
 	}
+
+	keyId := testKeyID(t, signer.Public())
+
+	// For ML-DSA keys, use our custom certificate creation.
+	if mldsaKey, ok := signer.(*mldsa.PrivateKey); ok {
+		template := &MLDSACertificateTemplate{
+			SerialNumber:   sn,
+			Subject:        pkix.Name{CommonName: result.Name},
+			URIs:           []*url.URL{id.URI()},
+			IsCA:           true,
+			NotAfter:       after,
+			NotBefore:      before,
+			AuthorityKeyId: keyId,
+			SubjectKeyId:   keyId,
+			KeyUsage: x509.KeyUsageCertSign |
+				x509.KeyUsageCRLSign |
+				x509.KeyUsageDigitalSignature,
+		}
+
+		bs, err := CreateMLDSACertificate(template, nil, mldsaKey.PublicKey(), mldsaKey)
+		if err != nil {
+			t.Fatalf("error generating ML-DSA CA certificate: %s", err)
+		}
+
+		certPEM, err := PEMEncodeMLDSACertificate(bs)
+		if err != nil {
+			t.Fatalf("error encoding ML-DSA CA certificate: %s", err)
+		}
+		result.RootCert = certPEM
+		result.ID = CalculateCertFingerprint(bs)
+		result.SerialNumber = uint64(sn.Int64())
+		result.NotBefore = before.UTC()
+		result.NotAfter = after.UTC()
+		result.PrivateKeyType = keyType
+		result.PrivateKeyBits = keyBits
+		result.IntermediateCerts = []string{}
+
+		// Cross-signing for ML-DSA
+		if xc != nil {
+			xcsigner, err := ParseSigner(xc.SigningKey)
+			if err != nil {
+				t.Fatalf("error parsing signing key: %s", err)
+			}
+			xcKeyId := testKeyID(t, xcsigner.Public())
+			template.AuthorityKeyId = xcKeyId
+
+			if xcMLDSA, ok := xcsigner.(*mldsa.PrivateKey); ok {
+				xcTemplate := &MLDSACertificateTemplate{
+					Subject: pkix.Name{CommonName: xc.Name},
+				}
+				bs, err := CreateMLDSACertificate(template, xcTemplate, mldsaKey.PublicKey(), xcMLDSA)
+				if err != nil {
+					t.Fatalf("error cross-signing ML-DSA CA certificate: %s", err)
+				}
+				certPEM, err := PEMEncodeMLDSACertificate(bs)
+				if err != nil {
+					t.Fatalf("error encoding cross-signed ML-DSA CA certificate: %s", err)
+				}
+				result.SigningCert = certPEM
+			}
+		}
+
+		return &result
+	}
+
 	template := x509.Certificate{
 		SerialNumber:          sn,
 		Subject:               pkix.Name{CommonName: result.Name},
@@ -103,8 +169,8 @@ func testCA(t testing.T, xc *structs.CARoot, keyType string, keyBits int, ttl ti
 		IsCA:           true,
 		NotAfter:       after,
 		NotBefore:      before,
-		AuthorityKeyId: testKeyID(t, signer.Public()),
-		SubjectKeyId:   testKeyID(t, signer.Public()),
+		AuthorityKeyId: keyId,
+		SubjectKeyId:   keyId,
 	}
 
 	bs, err := x509.CreateCertificate(
@@ -140,10 +206,6 @@ func testCA(t testing.T, xc *structs.CARoot, keyType string, keyBits int, ttl ti
 		}
 
 		// Set the authority key to be the previous one.
-		// NOTE(mitchellh): From Paul Banks:  if we have to cross-sign a cert
-		// that came from outside (e.g. vault) we can't rely on them using the
-		// same KeyID hashing algo we do so we'd need to actually copy this
-		// from the xc cert's subjectKeyIdentifier extension.
 		template.AuthorityKeyId = testKeyID(t, xcsigner.Public())
 
 		// Create the new certificate where the parent is the previous
@@ -219,12 +281,68 @@ func testLeafWithID(t testing.T, spiffeId CertURI, dnsSAN string, root *structs.
 		return "", "", fmt.Errorf("failed to generate private key: %s", err)
 	}
 
+	if dnsSAN == "" {
+		dnsSAN = "localhost"
+	}
+
+	// For ML-DSA CA keys, use our custom certificate creation.
+	if mldsaCA, ok := caSigner.(*mldsa.PrivateKey); ok {
+		var dnsNames []string
+		if dnsSAN != "" {
+			dnsNames = []string{dnsSAN}
+		}
+
+		template := &MLDSACertificateTemplate{
+			SerialNumber:   sn,
+			URIs:           []*url.URL{spiffeId.URI()},
+			DNSNames:       dnsNames,
+			NotAfter:       time.Now().Add(expiration),
+			NotBefore:      time.Now(),
+			AuthorityKeyId: testKeyID(t, caSigner.Public()),
+			SubjectKeyId:   testKeyID(t, pkSigner.Public()),
+			KeyUsage: x509.KeyUsageDataEncipherment |
+				x509.KeyUsageKeyAgreement |
+				x509.KeyUsageDigitalSignature |
+				x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage: []x509.ExtKeyUsage{
+				x509.ExtKeyUsageClientAuth,
+				x509.ExtKeyUsageServerAuth,
+			},
+		}
+
+		parentTemplate := &MLDSACertificateTemplate{
+			Subject: caCert.Subject,
+		}
+
+		// Check if the leaf key is also ML-DSA
+		if mldsaLeaf, ok := pkSigner.(*mldsa.PrivateKey); ok {
+			bs, err := CreateMLDSACertificate(template, parentTemplate, mldsaLeaf.PublicKey(), mldsaCA)
+			if err != nil {
+				return "", "", fmt.Errorf("error generating ML-DSA leaf certificate: %s", err)
+			}
+			certPEM, err := PEMEncodeMLDSACertificate(bs)
+			if err != nil {
+				return "", "", fmt.Errorf("error encoding ML-DSA leaf certificate: %s", err)
+			}
+			return certPEM, pkPEM, nil
+		}
+
+		// Classical leaf key with ML-DSA CA
+		bs, err := CreateMLDSACertificateWithClassicalPublicKey(
+			template, parentTemplate, pkSigner.Public(), mldsaCA)
+		if err != nil {
+			return "", "", fmt.Errorf("error generating leaf certificate with ML-DSA CA: %s", err)
+		}
+		certPEM, err := PEMEncodeMLDSACertificate(bs)
+		if err != nil {
+			return "", "", fmt.Errorf("error encoding leaf certificate: %s", err)
+		}
+		return certPEM, pkPEM, nil
+	}
+
 	rootKeyType, _, err := KeyInfoFromCert(caCert)
 	if err != nil {
 		return "", "", fmt.Errorf("error getting CA key type: %s", err)
-	}
-	if dnsSAN == "" {
-		dnsSAN = "localhost"
 	}
 
 	// Cert template for generation

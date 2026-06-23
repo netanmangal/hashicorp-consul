@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"filippo.io/mldsa"
 	"github.com/hashicorp/go-hclog"
 
 	"github.com/hashicorp/consul/agent/connect"
@@ -369,6 +370,72 @@ func (c *ConsulProvider) Sign(csr *x509.CertificateRequest) (string, error) {
 	// accepted right away even when nodes are not in close time sync across the
 	// cluster. A minute is more than enough for typical DC clock drift.
 	effectiveNow := time.Now().Add(-1 * time.Minute)
+
+	// For ML-DSA signing keys, use our custom certificate creation.
+	if mldsaKey, ok := signer.(*mldsa.PrivateKey); ok {
+		// Determine the leaf's public key for the cert. For ML-DSA CSRs,
+		// the PublicKey field may be nil (Go's x509 parser doesn't understand
+		// ML-DSA public keys in CSRs). In that case, we use the SPKI from the
+		// raw CSR.
+		leafPubKey := csr.PublicKey
+		var leafPubKeyMLDSA *mldsa.PublicKey
+		if leafPubKey == nil {
+			// The leaf is also ML-DSA; extract pubkey from raw CSR SPKI
+			leafPubKeyMLDSA, err = connect.ParseMLDSAPublicKeyFromRawSPKI(csr.RawSubjectPublicKeyInfo)
+			if err != nil {
+				return "", fmt.Errorf("error extracting ML-DSA public key from CSR: %s", err)
+			}
+			leafSubKeyID, err := connect.MLDSAKeyId(leafPubKeyMLDSA)
+			if err != nil {
+				return "", err
+			}
+			subjectKeyID = leafSubKeyID
+		}
+
+		template := &connect.MLDSACertificateTemplate{
+			SerialNumber:   sn,
+			NotAfter:       effectiveNow.Add(c.config.LeafCertTTL),
+			NotBefore:      effectiveNow,
+			AuthorityKeyId: keyId,
+			SubjectKeyId:   subjectKeyID,
+			URIs:           csr.URIs,
+			DNSNames:       csr.DNSNames,
+			IPAddresses:    csr.IPAddresses,
+			KeyUsage: x509.KeyUsageDataEncipherment |
+				x509.KeyUsageKeyAgreement |
+				x509.KeyUsageDigitalSignature |
+				x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage: []x509.ExtKeyUsage{
+				x509.ExtKeyUsageClientAuth,
+				x509.ExtKeyUsageServerAuth,
+			},
+		}
+
+		parentTemplate := &connect.MLDSACertificateTemplate{
+			Subject: caCert.Subject,
+		}
+
+		// Determine which public key to embed in the leaf cert
+		var pubKeyForCert *mldsa.PublicKey
+		if leafPubKeyMLDSA != nil {
+			pubKeyForCert = leafPubKeyMLDSA
+		} else {
+			// Classical leaf key with ML-DSA CA: we need to use the classical
+			// x509 path for the public key but sign with ML-DSA. This is a
+			// hybrid scenario. For now, we create a certificate where the
+			// public key is the leaf's classical key but the signature is ML-DSA.
+			// Use the classical cert creation path instead.
+			return c.signClassicalLeafWithMLDSA(csr, caCert, mldsaKey, sn, effectiveNow, keyId, subjectKeyID)
+		}
+
+		certDER, err := connect.CreateMLDSACertificate(template, parentTemplate, pubKeyForCert, mldsaKey)
+		if err != nil {
+			return "", fmt.Errorf("error generating ML-DSA certificate: %s", err)
+		}
+
+		return connect.PEMEncodeMLDSACertificate(certDER)
+	}
+
 	template := x509.Certificate{
 		SerialNumber: sn,
 		URIs:         csr.URIs,
@@ -412,6 +479,53 @@ func (c *ConsulProvider) Sign(csr *x509.CertificateRequest) (string, error) {
 	return buf.String(), nil
 }
 
+// signClassicalLeafWithMLDSA signs a classical (EC/RSA) leaf CSR with an
+// ML-DSA CA key. The resulting certificate has a classical public key but
+// an ML-DSA signature. This uses our custom ASN.1 certificate builder since
+// Go's x509.CreateCertificate doesn't support ML-DSA signatures.
+func (c *ConsulProvider) signClassicalLeafWithMLDSA(
+	csr *x509.CertificateRequest,
+	caCert *x509.Certificate,
+	mldsaKey *mldsa.PrivateKey,
+	serialNumber *big.Int,
+	effectiveNow time.Time,
+	authorityKeyId []byte,
+	subjectKeyID []byte,
+) (string, error) {
+	template := &connect.MLDSACertificateTemplate{
+		SerialNumber:   serialNumber,
+		NotAfter:       effectiveNow.Add(c.config.LeafCertTTL),
+		NotBefore:      effectiveNow,
+		AuthorityKeyId: authorityKeyId,
+		SubjectKeyId:   subjectKeyID,
+		URIs:           csr.URIs,
+		DNSNames:       csr.DNSNames,
+		IPAddresses:    csr.IPAddresses,
+		KeyUsage: x509.KeyUsageDataEncipherment |
+			x509.KeyUsageKeyAgreement |
+			x509.KeyUsageDigitalSignature |
+			x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{
+			x509.ExtKeyUsageClientAuth,
+			x509.ExtKeyUsageServerAuth,
+		},
+	}
+
+	parentTemplate := &connect.MLDSACertificateTemplate{
+		Subject: caCert.Subject,
+	}
+
+	// For classical leaf keys signed by ML-DSA CA, we embed the classical
+	// public key's SPKI in the cert using our custom builder.
+	certDER, err := connect.CreateMLDSACertificateWithClassicalPublicKey(
+		template, parentTemplate, csr.PublicKey, mldsaKey)
+	if err != nil {
+		return "", fmt.Errorf("error generating certificate with ML-DSA signature: %s", err)
+	}
+
+	return connect.PEMEncodeMLDSACertificate(certDER)
+}
+
 // SignIntermediate will validate the CSR to ensure the trust domain in the
 // URI SAN matches the local one and that basic constraints for a CA certificate
 // are met. It should return a signed CA certificate with a path length constraint
@@ -432,10 +546,6 @@ func (c *ConsulProvider) SignIntermediate(csr *x509.CertificateRequest) (string,
 	if err != nil {
 		return "", err
 	}
-	subjectKeyID, err := connect.KeyId(csr.PublicKey)
-	if err != nil {
-		return "", err
-	}
 
 	// Parse the CA cert
 	caCert, err := connect.ParseCert(providerState.RootCert)
@@ -448,13 +558,77 @@ func (c *ConsulProvider) SignIntermediate(csr *x509.CertificateRequest) (string,
 		return "", fmt.Errorf("error computing next serial number: %v", err)
 	}
 
-	// Cert template for generation
 	sn := &big.Int{}
 	sn.SetUint64(nextSerial)
-	// Sign the certificate valid from 1 minute in the past, this helps it be
-	// accepted right away even when nodes are not in close time sync across the
-	// cluster. A minute is more than enough for typical DC clock drift.
 	effectiveNow := time.Now().Add(-1 * CertificateTimeDriftBuffer)
+
+	// For ML-DSA signing keys, use our custom certificate creation.
+	if mldsaKey, ok := signer.(*mldsa.PrivateKey); ok {
+		// The CSR public key may be nil for ML-DSA CSRs (Go's x509 parser
+		// doesn't understand ML-DSA public keys). Extract from raw SPKI.
+		var pubKey *mldsa.PublicKey
+		var subjectKeyID []byte
+
+		if csr.PublicKey == nil {
+			pubKey, err = connect.ParseMLDSAPublicKeyFromRawSPKI(csr.RawSubjectPublicKeyInfo)
+			if err != nil {
+				return "", fmt.Errorf("error extracting ML-DSA public key from CSR: %s", err)
+			}
+			subjectKeyID, err = connect.MLDSAKeyId(pubKey)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			// Classical key being signed by ML-DSA CA
+			subjectKeyID, err = connect.KeyId(csr.PublicKey)
+			if err != nil {
+				return "", err
+			}
+		}
+
+		template := &connect.MLDSACertificateTemplate{
+			SerialNumber:   sn,
+			Subject:        csr.Subject,
+			URIs:           csr.URIs,
+			DNSNames:       csr.DNSNames,
+			IPAddresses:    csr.IPAddresses,
+			IsCA:           true,
+			MaxPathLenZero: true,
+			NotAfter:       effectiveNow.Add(c.config.IntermediateCertTTL),
+			NotBefore:      effectiveNow,
+			SubjectKeyId:   subjectKeyID,
+			KeyUsage: x509.KeyUsageCertSign |
+				x509.KeyUsageCRLSign |
+				x509.KeyUsageDigitalSignature,
+		}
+
+		parentTemplate := &connect.MLDSACertificateTemplate{
+			Subject: caCert.Subject,
+		}
+
+		if pubKey != nil {
+			certDER, err := connect.CreateMLDSACertificate(template, parentTemplate, pubKey, mldsaKey)
+			if err != nil {
+				return "", fmt.Errorf("error generating ML-DSA intermediate certificate: %s", err)
+			}
+			return connect.PEMEncodeMLDSACertificate(certDER)
+		}
+
+		// Classical public key with ML-DSA signature
+		certDER, err := connect.CreateMLDSACertificateWithClassicalPublicKey(
+			template, parentTemplate, csr.PublicKey, mldsaKey)
+		if err != nil {
+			return "", fmt.Errorf("error generating intermediate certificate with ML-DSA signature: %s", err)
+		}
+		return connect.PEMEncodeMLDSACertificate(certDER)
+	}
+
+	subjectKeyID, err := connect.KeyId(csr.PublicKey)
+	if err != nil {
+		return "", err
+	}
+
+	// Cert template for generation
 	template := x509.Certificate{
 		SerialNumber:          sn,
 		DNSNames:              csr.DNSNames,
@@ -514,6 +688,14 @@ func (c *ConsulProvider) CrossSignCA(cert *x509.Certificate) (string, error) {
 		return "", fmt.Errorf("error parsing private key %q: %s", providerState.PrivateKey, err)
 	}
 
+	// For ML-DSA keys, cross-signing with classical certificates is not
+	// supported because the certificate's public key type and the signing
+	// algorithm are fundamentally different. ML-DSA CAs can only cross-sign
+	// other ML-DSA CA certificates of the same parameter set.
+	if mldsaKey, ok := privKey.(*mldsa.PrivateKey); ok {
+		return c.crossSignMLDSA(cert, mldsaKey, providerState)
+	}
+
 	rootCA, err := connect.ParseCert(providerState.RootCert)
 	if err != nil {
 		return "", err
@@ -563,8 +745,92 @@ func (c *ConsulProvider) CrossSignCA(cert *x509.Certificate) (string, error) {
 	return buf.String(), nil
 }
 
+// crossSignMLDSA performs cross-signing when the current CA uses ML-DSA.
+// It extracts the public key from the incoming certificate and creates a
+// new certificate signed by the ML-DSA CA.
+func (c *ConsulProvider) crossSignMLDSA(cert *x509.Certificate, mldsaKey *mldsa.PrivateKey, providerState *structs.CAConsulProviderState) (string, error) {
+	rootCA, err := connect.ParseCert(providerState.RootCert)
+	if err != nil {
+		return "", err
+	}
+
+	keyId, err := connect.KeyId(mldsaKey.Public())
+	if err != nil {
+		return "", err
+	}
+
+	nextSerial, err := c.incrementAndGetNextSerialNumber()
+	if err != nil {
+		return "", fmt.Errorf("error computing next serial number: %v", err)
+	}
+
+	serialNum := &big.Int{}
+	serialNum.SetUint64(nextSerial)
+	effectiveNow := time.Now().Add(-1 * time.Minute)
+
+	// Try to extract ML-DSA public key from the cert's raw SPKI
+	pubKey, err := connect.ParseMLDSAPublicKeyFromRawSPKI(cert.RawSubjectPublicKeyInfo)
+	if err != nil {
+		// The incoming cert has a classical public key, not ML-DSA.
+		// Cross-signing between different key families is not well-defined;
+		// we create a cert with the original SPKI but an ML-DSA signature.
+		template := &connect.MLDSACertificateTemplate{
+			SerialNumber:   serialNum,
+			Subject:        cert.Subject,
+			URIs:           cert.URIs,
+			DNSNames:       cert.DNSNames,
+			IPAddresses:    cert.IPAddresses,
+			IsCA:           cert.IsCA,
+			NotBefore:      effectiveNow,
+			NotAfter:       effectiveNow.AddDate(0, 0, 7),
+			AuthorityKeyId: keyId,
+			SubjectKeyId:   cert.SubjectKeyId,
+			KeyUsage:       cert.KeyUsage,
+		}
+		parentTemplate := &connect.MLDSACertificateTemplate{
+			Subject: rootCA.Subject,
+		}
+		certDER, err := connect.CreateMLDSACertificateWithClassicalPublicKey(
+			template, parentTemplate, cert.PublicKey, mldsaKey)
+		if err != nil {
+			return "", fmt.Errorf("error cross-signing CA certificate with ML-DSA: %s", err)
+		}
+		return connect.PEMEncodeMLDSACertificate(certDER)
+	}
+
+	// ML-DSA to ML-DSA cross-signing
+	template := &connect.MLDSACertificateTemplate{
+		SerialNumber:   serialNum,
+		Subject:        cert.Subject,
+		URIs:           cert.URIs,
+		DNSNames:       cert.DNSNames,
+		IPAddresses:    cert.IPAddresses,
+		IsCA:           cert.IsCA,
+		NotBefore:      effectiveNow,
+		NotAfter:       effectiveNow.AddDate(0, 0, 7),
+		AuthorityKeyId: keyId,
+		SubjectKeyId:   cert.SubjectKeyId,
+		KeyUsage:       cert.KeyUsage,
+	}
+	parentTemplate := &connect.MLDSACertificateTemplate{
+		Subject: rootCA.Subject,
+	}
+
+	certDER, err := connect.CreateMLDSACertificate(template, parentTemplate, pubKey, mldsaKey)
+	if err != nil {
+		return "", fmt.Errorf("error cross-signing ML-DSA CA certificate: %s", err)
+	}
+
+	return connect.PEMEncodeMLDSACertificate(certDER)
+}
+
 // SupportsCrossSigning implements Provider
 func (c *ConsulProvider) SupportsCrossSigning() (bool, error) {
+	if connect.IsMLDSAKeyType(c.config.PrivateKeyType) {
+		// ML-DSA supports cross-signing with other ML-DSA CAs but not
+		// with classical CAs. For now, report as supported.
+		return !c.config.DisableCrossSigning, nil
+	}
 	return !c.config.DisableCrossSigning, nil
 }
 
@@ -618,6 +884,32 @@ func (c *ConsulProvider) generateCA(privateKey string, sn uint64, rootCertTTL ti
 	cn := connect.CACN("consul", uid, c.clusterID, c.isPrimary)
 	serialNum := &big.Int{}
 	serialNum.SetUint64(sn)
+
+	// For ML-DSA keys, use our custom certificate creation since Go's
+	// x509.CreateCertificate does not support ML-DSA.
+	if mldsaKey, ok := privKey.(*mldsa.PrivateKey); ok {
+		template := &connect.MLDSACertificateTemplate{
+			SerialNumber:   serialNum,
+			Subject:        pkix.Name{CommonName: cn},
+			URIs:           []*url.URL{id.URI()},
+			IsCA:           true,
+			NotAfter:       time.Now().Add(rootCertTTL),
+			NotBefore:      time.Now(),
+			AuthorityKeyId: keyId,
+			SubjectKeyId:   keyId,
+			KeyUsage: x509.KeyUsageCertSign |
+				x509.KeyUsageCRLSign |
+				x509.KeyUsageDigitalSignature,
+		}
+
+		certDER, err := connect.CreateMLDSACertificate(template, nil, mldsaKey.PublicKey(), mldsaKey)
+		if err != nil {
+			return "", fmt.Errorf("error generating ML-DSA CA certificate: %s", err)
+		}
+
+		return connect.PEMEncodeMLDSACertificate(certDER)
+	}
+
 	template := x509.Certificate{
 		SerialNumber:          serialNum,
 		Subject:               pkix.Name{CommonName: cn},

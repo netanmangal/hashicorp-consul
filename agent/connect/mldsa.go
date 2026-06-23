@@ -841,3 +841,118 @@ func PEMEncodeMLDSACSR(der []byte) (string, error) {
 	}
 	return buf.String(), nil
 }
+
+// ParseMLDSAPublicKeyFromRawSPKI extracts an ML-DSA public key from a raw
+// SubjectPublicKeyInfo DER structure. This is needed because Go's x509 parser
+// sets PublicKey to nil for unknown key types.
+func ParseMLDSAPublicKeyFromRawSPKI(spki []byte) (*mldsa.PublicKey, error) {
+	type subjectPublicKeyInfo struct {
+		Algorithm pkix.AlgorithmIdentifier
+		PublicKey asn1.BitString
+	}
+
+	var info subjectPublicKeyInfo
+	rest, err := asn1.Unmarshal(spki, &info)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing SPKI: %w", err)
+	}
+	if len(rest) > 0 {
+		return nil, errors.New("trailing data after SPKI")
+	}
+
+	keyType, err := mldsaKeyTypeForOID(info.Algorithm.Algorithm)
+	if err != nil {
+		return nil, err
+	}
+
+	params, err := mldsaParams(keyType)
+	if err != nil {
+		return nil, err
+	}
+
+	return mldsa.NewPublicKey(params, info.PublicKey.Bytes)
+}
+
+// CreateMLDSACertificateWithClassicalPublicKey creates a certificate where
+// the subject's public key is a classical (EC/RSA) key but the certificate
+// is signed with an ML-DSA key. This is used when an ML-DSA CA signs leaf
+// certificates for services that use classical keys.
+func CreateMLDSACertificateWithClassicalPublicKey(
+	template *MLDSACertificateTemplate,
+	parent *MLDSACertificateTemplate,
+	classicalPublicKey crypto.PublicKey,
+	signer *mldsa.PrivateKey,
+) ([]byte, error) {
+	signerPubKey := signer.PublicKey()
+	sigOID, err := mldsaOIDForPublicKey(signerPubKey)
+	if err != nil {
+		return nil, err
+	}
+	sigAlgo := pkix.AlgorithmIdentifier{Algorithm: sigOID}
+
+	// Use Go's standard x509 marshaling for the classical public key
+	pubKeyDER, err := x509.MarshalPKIXPublicKey(classicalPublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("error encoding classical public key: %w", err)
+	}
+
+	// Build extensions
+	extensions, err := buildMLDSACertExtensions(template)
+	if err != nil {
+		return nil, err
+	}
+
+	// Encode subject and issuer
+	issuerTemplate := template
+	if parent != nil {
+		issuerTemplate = parent
+	}
+
+	subjectDER, err := asn1.Marshal(template.Subject.ToRDNSequence())
+	if err != nil {
+		return nil, fmt.Errorf("error encoding subject: %w", err)
+	}
+	issuerDER, err := asn1.Marshal(issuerTemplate.Subject.ToRDNSequence())
+	if err != nil {
+		return nil, fmt.Errorf("error encoding issuer: %w", err)
+	}
+
+	// Build TBSCertificate
+	tbsDER, err := buildTBSCertificateDER(
+		template.SerialNumber,
+		sigAlgo,
+		issuerDER,
+		template.NotBefore, template.NotAfter,
+		subjectDER,
+		pubKeyDER,
+		extensions,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("error building TBSCertificate: %w", err)
+	}
+
+	// Sign the TBSCertificate
+	sig, err := signer.Sign(rand.Reader, tbsDER, &mldsa.Options{})
+	if err != nil {
+		return nil, fmt.Errorf("error signing certificate: %w", err)
+	}
+
+	// Build the final Certificate structure
+	certDER, err := asn1.Marshal(struct {
+		TBS       asn1.RawValue
+		SigAlgo   pkix.AlgorithmIdentifier
+		Signature asn1.BitString
+	}{
+		TBS:     asn1.RawValue{FullBytes: tbsDER},
+		SigAlgo: sigAlgo,
+		Signature: asn1.BitString{
+			Bytes:     sig,
+			BitLength: len(sig) * 8,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("error encoding certificate: %w", err)
+	}
+
+	return certDER, nil
+}
