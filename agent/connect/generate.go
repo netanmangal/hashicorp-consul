@@ -26,6 +26,10 @@ const (
 	PrivateKeyTypeRSA        = "rsa"
 	MinPrivateKeyBitsRSA     = 2048
 	DefaultPrivateKeyBitsRSA = 4096
+
+	// ML-DSA (FIPS 204) post-quantum key types.
+	PrivateKeyTypeMLDSA65 = "ml-dsa-65"
+	PrivateKeyTypeMLDSA87 = "ml-dsa-87"
 )
 
 func pemEncode(value []byte, blockType string) (string, error) {

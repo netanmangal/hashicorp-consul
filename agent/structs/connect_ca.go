@@ -424,15 +424,17 @@ type CommonCAProviderConfig struct {
 	// PrivateKeyType specifies which type of key the CA should generate. It only
 	// applies when the provider is generating its own key and is ignored if the
 	// provider already has a key or an external key is provided. Supported values
-	// are "ec" or "rsa". "ec" is the default and will generate a NIST P-256
-	// Elliptic key.
+	// are "ec", "rsa", "ml-dsa-65", or "ml-dsa-87". "ec" is the default and
+	// will generate a NIST P-256 Elliptic key. "ml-dsa-65" and "ml-dsa-87" are
+	// post-quantum ML-DSA (FIPS 204) signature schemes.
 	PrivateKeyType string
 
 	// PrivateKeyBits specifies the number of bits the CA's private key should
 	// use. For RSA, supported values are 2048 and 4096. For EC, supported values
 	// are 224, 256, 384 and 521 and correspond to the NIST P-* curve of the same
-	// name. As with PrivateKeyType this is only relevant whan the provier is
-	// generating new CA keys (root or intermediate).
+	// name. For ML-DSA key types, this field is ignored as the security level is
+	// determined by the key type. As with PrivateKeyType this is only relevant
+	// when the provider is generating new CA keys (root or intermediate).
 	PrivateKeyBits int
 }
 
@@ -498,8 +500,11 @@ func (c CommonCAProviderConfig) Validate() error {
 		if c.PrivateKeyBits != 2048 && c.PrivateKeyBits != 4096 {
 			return fmt.Errorf("RSA key length must be 2048 or 4096 bits")
 		}
+	case "ml-dsa-65", "ml-dsa-87":
+		// ML-DSA key types have fixed sizes determined by the parameter set.
+		// PrivateKeyBits is ignored for these types.
 	default:
-		return fmt.Errorf("private key type must be either 'ec' or 'rsa'")
+		return fmt.Errorf("private key type must be 'ec', 'rsa', 'ml-dsa-65', or 'ml-dsa-87'")
 	}
 
 	return nil
