@@ -16,15 +16,24 @@ import (
 	"net"
 	"net/url"
 	"strings"
+
+	"filippo.io/mldsa"
 )
 
 // SigAlgoForKey returns the preferred x509.SignatureAlgorithm for a given key
 // based on it's type. If the key type is not supported we return
 // ECDSAWithSHA256 on the basis that it will fail anyway and we've already type
 // checked keys by the time we call this in general.
+//
+// For ML-DSA keys, this returns UnknownSignatureAlgorithm since Go's x509
+// package does not yet define ML-DSA signature algorithms. Certificate
+// creation for ML-DSA keys must use CreateMLDSACertificate instead.
 func SigAlgoForKey(key crypto.Signer) x509.SignatureAlgorithm {
 	if _, ok := key.(*rsa.PrivateKey); ok {
 		return x509.SHA256WithRSA
+	}
+	if _, ok := key.(*mldsa.PrivateKey); ok {
+		return x509.UnknownSignatureAlgorithm
 	}
 	// We default to ECDSA but don't bother detecting invalid key types as we do
 	// that in lots of other places and it will fail anyway if we try to sign with
@@ -36,10 +45,15 @@ func SigAlgoForKey(key crypto.Signer) x509.SignatureAlgorithm {
 // key type string from configuration or an existing cert. If the key type is
 // not supported we return ECDSAWithSHA256 on the basis that it will fail anyway
 // and we've already type checked config by the time we call this in general.
+//
+// For ML-DSA key types, this returns UnknownSignatureAlgorithm since Go's x509
+// package does not yet define ML-DSA signature algorithms.
 func SigAlgoForKeyType(keyType string) x509.SignatureAlgorithm {
 	switch keyType {
 	case "rsa":
 		return x509.SHA256WithRSA
+	case PrivateKeyTypeMLDSA65, PrivateKeyTypeMLDSA87:
+		return x509.UnknownSignatureAlgorithm
 	case "ec":
 		fallthrough
 	default:
@@ -66,6 +80,22 @@ func CreateCSR(uri CertURI, privateKey crypto.Signer,
 			formattedDNSNames = append(formattedDNSNames, formattedHost)
 			uniqueNames[formattedHost] = struct{}{}
 		}
+	}
+
+	// For ML-DSA keys, use our custom CSR creation since Go's x509 package
+	// does not support ML-DSA.
+	if mldsaKey, ok := privateKey.(*mldsa.PrivateKey); ok {
+		template := &x509.CertificateRequest{
+			URIs:            []*url.URL{uri.URI()},
+			ExtraExtensions: extensions,
+			DNSNames:        formattedDNSNames,
+			IPAddresses:     ipAddresses,
+		}
+		csrDER, err := CreateMLDSACertificateRequest(template, mldsaKey)
+		if err != nil {
+			return "", err
+		}
+		return PEMEncodeMLDSACSR(csrDER)
 	}
 
 	template := &x509.CertificateRequest{

@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+
+	"filippo.io/mldsa"
 )
 
 // ParseCert parses the x509 certificate from a PEM-encoded value.
@@ -131,6 +133,11 @@ func ParseSigner(pemValue string) (crypto.Signer, error) {
 		return x509.ParsePKCS1PrivateKey(block.Bytes)
 
 	case "PRIVATE KEY":
+		// Try ML-DSA PKCS#8 first, then fall back to standard x509
+		if sk, err := parseMLDSAPrivateKeyPKCS8(block.Bytes); err == nil {
+			return sk, nil
+		}
+
 		signer, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 		if err != nil {
 			return nil, err
@@ -164,25 +171,26 @@ func ParseCSR(pemValue string) (*x509.CertificateRequest, error) {
 }
 
 // KeyId returns a x509 KeyId from the given signing key. The key must be
-// an *ecdsa.PublicKey currently, but may support more types in the future.
+// an *ecdsa.PublicKey, *rsa.PublicKey, or *mldsa.PublicKey.
 func KeyId(raw interface{}) ([]byte, error) {
-	switch raw.(type) {
-	case *ecdsa.PublicKey:
-	case *rsa.PublicKey:
+	switch pk := raw.(type) {
+	case *ecdsa.PublicKey, *rsa.PublicKey:
+		// This is not standard; RFC allows any unique identifier as long as they
+		// match in subject/authority chains but suggests specific hashing of DER
+		// bytes of public key including DER tags.
+		bs, err := x509.MarshalPKIXPublicKey(raw)
+		if err != nil {
+			return nil, err
+		}
+		kID := sha256.Sum256(bs)
+		return kID[:], nil
+
+	case *mldsa.PublicKey:
+		return MLDSAKeyId(pk)
+
 	default:
 		return nil, fmt.Errorf("invalid key type: %T", raw)
 	}
-
-	// This is not standard; RFC allows any unique identifier as long as they
-	// match in subject/authority chains but suggests specific hashing of DER
-	// bytes of public key including DER tags.
-	bs, err := x509.MarshalPKIXPublicKey(raw)
-	if err != nil {
-		return nil, err
-	}
-
-	kID := sha256.Sum256(bs)
-	return kID[:], nil
 }
 
 // EncodeSerialNumber encodes the given serial number as a colon-hex encoded
@@ -222,6 +230,16 @@ func KeyInfoFromCert(cert *x509.Certificate) (keyType string, keyBits int, err e
 		return "ec", k.Curve.Params().BitSize, nil
 	case *rsa.PublicKey:
 		return "rsa", k.N.BitLen(), nil
+	case *mldsa.PublicKey:
+		params := k.Parameters()
+		switch {
+		case params == mldsa.MLDSA65():
+			return PrivateKeyTypeMLDSA65, 0, nil
+		case params == mldsa.MLDSA87():
+			return PrivateKeyTypeMLDSA87, 0, nil
+		default:
+			return "", 0, fmt.Errorf("unknown ML-DSA parameter set")
+		}
 	default:
 		return "", 0, fmt.Errorf("unsupported key type")
 	}

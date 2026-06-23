@@ -98,13 +98,15 @@ func generateECDSAKey(keyBits int) (crypto.Signer, string, error) {
 	return pk, pemBlock, nil
 }
 
-// GeneratePrivateKey generates a new Private key
+// GeneratePrivateKeyWithConfig generates a new Private key
 func GeneratePrivateKeyWithConfig(keyType string, keyBits int) (crypto.Signer, string, error) {
 	switch strings.ToLower(keyType) {
 	case PrivateKeyTypeRSA:
 		return generateRSAKey(keyBits)
 	case DefaultPrivateKeyType:
 		return generateECDSAKey(keyBits)
+	case PrivateKeyTypeMLDSA65, PrivateKeyTypeMLDSA87:
+		return generateMLDSAKey(keyType)
 	default:
 		return nil, "", fmt.Errorf("unknown private key type requested: %s", keyType)
 	}
