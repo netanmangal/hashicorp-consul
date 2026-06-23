@@ -696,6 +696,14 @@ func (c *ConsulProvider) CrossSignCA(cert *x509.Certificate) (string, error) {
 		return c.crossSignMLDSA(cert, mldsaKey, providerState)
 	}
 
+	// The incoming cert may have an ML-DSA public key that Go's x509 parser
+	// cannot understand (PublicKey will be nil). Classical CAs cannot
+	// cross-sign ML-DSA certificates.
+	if cert.PublicKey == nil {
+		return "", fmt.Errorf("cannot cross-sign certificate with unknown public key type; " +
+			"cross-signing between classical and ML-DSA key families is not supported")
+	}
+
 	rootCA, err := connect.ParseCert(providerState.RootCert)
 	if err != nil {
 		return "", err

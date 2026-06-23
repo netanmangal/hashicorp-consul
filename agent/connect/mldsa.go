@@ -22,10 +22,15 @@ import (
 	"filippo.io/mldsa"
 )
 
-// ML-DSA (FIPS 204) OIDs from NIST / RFC 9708.
+// ML-DSA (FIPS 204) OIDs from NIST (RFC 9881).
+//
+//	id-ml-dsa-65  OID ::= 2.16.840.1.101.3.4.3.18
+//	id-ml-dsa-87  OID ::= 2.16.840.1.101.3.4.3.19
+//
+// Note: id-ml-dsa-44 (not used here) is 2.16.840.1.101.3.4.3.17.
 var (
-	oidMLDSA65 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 17}
-	oidMLDSA87 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
+	oidMLDSA65 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
+	oidMLDSA87 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 19}
 )
 
 // pemBlockTypeMLDSA is the PEM block type for ML-DSA private key seeds.
