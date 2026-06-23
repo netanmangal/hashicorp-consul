@@ -43,6 +43,16 @@ var KeyTestCases = []KeyTestCase{
 		KeyType: "rsa",
 		KeyBits: 2048,
 	},
+	{
+		Desc:    "ML-DSA-65",
+		KeyType: connect.PrivateKeyTypeMLDSA65,
+		KeyBits: 0,
+	},
+	{
+		Desc:    "ML-DSA-87",
+		KeyType: connect.PrivateKeyTypeMLDSA87,
+		KeyBits: 0,
+	},
 }
 
 type KeyTestCase struct {

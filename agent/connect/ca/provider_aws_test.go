@@ -781,7 +781,7 @@ func TestParseAWSCAConfig(t *testing.T) {
 				"PrivateKeyBits": 256,
 			},
 			wantErr:     true,
-			errContains: "private key type must be either 'ec' or 'rsa'",
+			errContains: "private key type must be 'ec', 'rsa', 'ml-dsa-65', or 'ml-dsa-87'",
 		},
 		{
 			name: "LeafCertTTL less than 24 hours",

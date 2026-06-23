@@ -4,12 +4,11 @@
 package connect
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"testing"
 	"time"
-
-	"crypto/x509"
-	"encoding/pem"
 
 	"github.com/stretchr/testify/require"
 
@@ -28,6 +27,8 @@ var goodParams = []KeyConfig{
 	{keyType: "ec", keyBits: 256},
 	{keyType: "ec", keyBits: 384},
 	{keyType: "ec", keyBits: 521},
+	{keyType: "ml-dsa-65", keyBits: 0},
+	{keyType: "ml-dsa-87", keyBits: 0},
 }
 var badParams = []KeyConfig{
 	{keyType: "rsa", keyBits: 0},
@@ -41,12 +42,15 @@ var badParams = []KeyConfig{
 }
 
 func makeConfig(kc KeyConfig) structs.CommonCAProviderConfig {
+	keyBits := kc.keyBits
+	// ML-DSA key types don't use PrivateKeyBits, but the Validate function
+	// doesn't care about the value, so we can leave it as 0.
 	return structs.CommonCAProviderConfig{
 		LeafCertTTL:         3 * 24 * time.Hour,
 		IntermediateCertTTL: 365 * 24 * time.Hour,
 		RootCertTTL:         10 * 365 * 24 * time.Hour,
 		PrivateKeyType:      kc.keyType,
-		PrivateKeyBits:      kc.keyBits,
+		PrivateKeyBits:      keyBits,
 	}
 }
 
@@ -77,6 +81,33 @@ func testGenerateECDSAKey(t *testing.T, bits int) {
 	require.Equal(t, bits, pk.Curve.Params().BitSize)
 }
 
+func testGenerateMLDSAKey(t *testing.T, keyType string) {
+	signer, pemBlock, err := GeneratePrivateKeyWithConfig(keyType, 0)
+	require.NoError(t, err)
+	require.Contains(t, pemBlock, "PRIVATE KEY")
+	require.NotNil(t, signer)
+
+	// Verify round-trip: parse the PEM back
+	parsedSigner, err := ParseSigner(pemBlock)
+	require.NoError(t, err)
+	require.NotNil(t, parsedSigner)
+
+	// Verify the key can sign
+	sig, err := signer.Sign(nil, []byte("test message"), nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, sig)
+
+	// Verify KeyId works
+	keyId, err := KeyId(signer.Public())
+	require.NoError(t, err)
+	require.Len(t, keyId, 32) // SHA-256
+
+	// Verify parsed key produces same KeyId
+	keyId2, err := KeyId(parsedSigner.Public())
+	require.NoError(t, err)
+	require.Equal(t, keyId, keyId2)
+}
+
 // Tests to make sure we are able to generate every type of private key supported by the x509 lib.
 func TestGenerateKeys(t *testing.T) {
 	if testing.Short() {
@@ -92,6 +123,8 @@ func TestGenerateKeys(t *testing.T) {
 					testGenerateRSAKey(t, params.keyBits)
 				case "ec":
 					testGenerateECDSAKey(t, params.keyBits)
+				case PrivateKeyTypeMLDSA65, PrivateKeyTypeMLDSA87:
+					testGenerateMLDSAKey(t, params.keyType)
 				default:
 					t.Fatalf("unknown key type: %s", params.keyType)
 				}
@@ -126,7 +159,8 @@ func TestValidateBadConfigs(t *testing.T) {
 }
 
 // Tests the ability of a CA to sign a CSR using a different key type. This is
-// allowed by TLS 1.2 and should succeed in all combinations.
+// allowed by TLS 1.2 and should succeed in all combinations (except where
+// Go's x509 package cannot handle the key type in x509.CreateCertificate).
 func TestSignatureMismatches(t *testing.T) {
 	if testing.Short() {
 		t.Skip("too slow for testing.Short")
@@ -138,14 +172,29 @@ func TestSignatureMismatches(t *testing.T) {
 			if p1 == p2 {
 				continue
 			}
+
+			// Skip cross-family combinations where a classical CA tries to
+			// sign an ML-DSA leaf. Go's x509.CreateCertificate cannot handle
+			// ML-DSA public keys as the subject key.
+			p1IsMLDSA := IsMLDSAKeyType(p1.keyType)
+			p2IsMLDSA := IsMLDSAKeyType(p2.keyType)
+			if !p1IsMLDSA && p2IsMLDSA {
+				continue
+			}
+
 			t.Run(fmt.Sprintf("TestMismatches-%s%d-%s%d", p1.keyType, p1.keyBits, p2.keyType, p2.keyBits), func(t *testing.T) {
 				ca := TestCAWithKeyType(t, nil, p1.keyType, p1.keyBits)
 				require.Equal(t, p1.keyType, ca.PrivateKeyType)
 				require.Equal(t, p1.keyBits, ca.PrivateKeyBits)
 				certPEM, keyPEM, err := testLeaf(t, "foobar.service.consul", "default", ca, p2.keyType, p2.keyBits)
 				require.NoError(t, err)
-				_, err = ParseCert(certPEM)
+				cert, err := ParseCert(certPEM)
 				require.NoError(t, err)
+				// For ML-DSA signed certs, the signature algorithm will be
+				// unknown to Go's x509 parser but the cert should still parse.
+				if IsMLDSAKeyType(p1.keyType) {
+					require.Equal(t, x509.UnknownSignatureAlgorithm, cert.SignatureAlgorithm)
+				}
 				_, err = ParseSigner(keyPEM)
 				require.NoError(t, err)
 			})

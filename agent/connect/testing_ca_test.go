@@ -29,6 +29,9 @@ func skipIfMissingOpenSSL(t *testing.T) {
 
 // Test that the TestCA and TestLeaf functions generate valid certificates.
 func testCAAndLeaf(t *testing.T, keyType string, keyBits int) {
+	if IsMLDSAKeyType(keyType) {
+		t.Skip("OpenSSL verification not available for ML-DSA certificates")
+	}
 	skipIfMissingOpenSSL(t)
 
 	// Create the certs
@@ -59,6 +62,9 @@ func testCAAndLeaf(t *testing.T, keyType string, keyBits int) {
 
 // Test cross-signing.
 func testCAAndLeaf_xc(t *testing.T, keyType string, keyBits int) {
+	if IsMLDSAKeyType(keyType) {
+		t.Skip("OpenSSL verification not available for ML-DSA certificates")
+	}
 	skipIfMissingOpenSSL(t)
 
 	// Create the certs
